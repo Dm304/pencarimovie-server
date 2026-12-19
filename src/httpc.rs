@@ -709,14 +709,14 @@ fn truthy_ok(v: &Value) -> bool {
 const WP_STALE_GRACE: i64 = 21_600;
 
 /// How long we are willing to WAIT for a fresh body when a stale copy already
-/// exists.
+/// exists, for the default [`cached_wp_json`] callers (the WordPress
+/// version/sponsor payload and the subtitle lookup). Three seconds covers a
+/// healthy origin by a wide margin and keeps a known-but-slow title from
+/// blocking on a stale copy.
 ///
-/// A stale copy is always better than a hang: the viewer is staring at an empty
-/// episode list. Measured on a real browse, `stream-files` for one episode timed
-/// out twice in a row — 15 s + 400 ms + 15 s — and only THEN fell back to the
-/// stale copy that was sitting in the cache the whole time. Three seconds covers
-/// a healthy origin by a wide margin (a warm call measures ~0.4-0.8 s) and turns
-/// the worst case for a known-but-slow title into 3 s instead of 30 s.
+/// `stream-files` passes its own longer budget through
+/// [`cached_wp_json_with_stale_budget`]: its cold title search takes 7-10 s and
+/// the default would pin a stale partial body forever.
 const WP_STALE_BUDGET_S: u64 = 3;
 
 /// How long the origin is treated as DOWN after a call that never completed.
@@ -864,14 +864,27 @@ fn needs_wp_retry(body: &Value) -> bool {
 ///     and paying it again only delays the stale answer.
 ///   • **The stale copy was consulted last.** It sat in the cache while the
 ///     request burned 30 s. When a stale copy exists the fresh attempt is now
-///     bounded by [`WP_STALE_BUDGET_S`], so the block is 3 s at worst.
+///     bounded by the caller's stale budget (3 s default; `stream-files` uses
+///     12 s because its cold title search takes 7-10 s).
 pub async fn cached_wp_json(url: &str, ttl: i64, timeout_secs: u64) -> Value {
+    cached_wp_json_with_stale_budget(url, ttl, timeout_secs, WP_STALE_BUDGET_S).await
+}
+
+/// [`cached_wp_json`] with an explicit stale-refresh budget. Only the
+/// `stream-files` title/episode search passes a non-default value; every other
+/// origin caller keeps [`WP_STALE_BUDGET_S`].
+pub async fn cached_wp_json_with_stale_budget(
+    url: &str,
+    ttl: i64,
+    timeout_secs: u64,
+    stale_budget_secs: u64,
+) -> Value {
     let url_owned = url.to_string();
     // Decided OUTSIDE the single-flight closure: whether a usable old copy exists
     // is what sets the budget, and the closure runs once for every waiter.
     let has_stale = crate::cache::get_stale("wp_json", url).is_some();
     let budget = if has_stale {
-        timeout_secs.min(WP_STALE_BUDGET_S)
+        timeout_secs.min(stale_budget_secs)
     } else {
         timeout_secs
     };
@@ -910,9 +923,11 @@ pub async fn cached_wp_json(url: &str, ttl: i64, timeout_secs: u64) -> Value {
                 &serde_json::json!({"url": url_owned, "budget_secs": budget}),
             );
         }
-        // Arm or clear the gate from the FINAL outcome, so the next request knows
-        // whether the origin is worth waiting on.
-        wp_note_status(status);
+        // The gate is armed/cleared inside `http_json_h_status()`: a timeout is
+        // slowness, not an outage, and must leave the gate alone. Calling
+        // `wp_note_status(status)` here armed it for 45 s on every stale-refresh
+        // timeout, so the next request failed fast before the slow fresh body
+        // could replace the stale partial rows.
         let cacheable = truthy_ok(&fresh);
         (fresh, cacheable)
     })

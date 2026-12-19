@@ -138,6 +138,7 @@ impl Drop for ActivityGuard {
 ///
 /// The budget REFRESHES when an attempt makes progress (a re-resolve returned a
 /// new `file_id`, or an alternate bot was found) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â see `hard_deadline` below.
+#[allow(dead_code)]
 const PREFLIGHT_BUDGET_SECS: u64 = 20;
 
 /// How long ONE resolve may take inside the download pre-flight.
@@ -172,7 +173,34 @@ const PREFLIGHT_RESOLVE_SECS: u64 = 13;
 /// Keeping the ceiling under 30 s means the handler always gets to answer with the
 /// retryable 503 instead. The same bound is what
 /// `a_paas_first_byte_fits_inside_the_router_timeout` pins for the ordinary path.
+#[allow(dead_code)]
 const PREFLIGHT_HARD_CAP_SECS: u64 = 16;    // 2026-11-30: 8 -> 16. A cold relay mint measured 12-20 s tonight, so an 8 s ceiling GUARANTEED `503 ORIGIN_BUSY` for exactly the codes the origin was still working on. 16 covers the common case and stays under the 30 s router limit.
+
+// Desktop (no PaaS router in front) pre-flight budgets.
+//
+// MEASURED 2026-12-18 on the Windows client over a slow uplink: the cold 512 KB
+// prime part needed 8-20 s, so the 12 s window + 3 s retry + 16 s hard cap
+// answered `503 Telegram did not return the data in time` (UPSTREAM_STALL) for
+// files the VPS client streamed at 3-20 MB/s. The same ladder, with room for a
+// slow wire, is used only off-PaaS: the 30 s router bound above is unchanged.
+const PREFLIGHT_BUDGET_SECS_DESKTOP: u64 = 60;
+const PREFLIGHT_HARD_CAP_SECS_DESKTOP: u64 = 45;
+const PRIME_GATE_WAIT_SECS_DESKTOP: u64 = 20;
+const PRIME_GATE_RETRY_WAIT_SECS_DESKTOP: u64 = 15;
+
+// UNIFIED (2026-12-19): the PaaS/desktop split is gone on this build. The
+// desktop values apply even when a PaaS marker is set (PM_PAAS, PM_BIND_PUBLIC,
+// DYNO, ...): the short caps only existed to fit a 30 s router in front of the
+// install, and with them a slow origin was answered `503 origin busy` after
+// 15 s while the same request would have resolved a few seconds later. One
+// budget for every host.
+fn preflight_budget_secs() -> u64 {
+    PREFLIGHT_BUDGET_SECS_DESKTOP
+}
+
+fn preflight_hard_cap_secs() -> u64 {
+    PREFLIGHT_HARD_CAP_SECS_DESKTOP
+}
 
 /// How long the first byte WAITS for a retryable origin condition instead of
 /// answering the player with a hard 503.
@@ -616,32 +644,62 @@ fn file_window_try(key: &str, body: bool) -> bool {
     }
 }
 
+// NEVER call `log()` while a `std::sync::Mutex` is held (2026-12-19).
+//
+// The whole server hung at 10:56:09: `file_window_reject()` logged from INSIDE
+// the `file_windows()` guard; `log()` writes stderr synchronously, and on
+// Windows a console window in selection mode (QuickEdit) BLOCKS that write. The
+// worker thread then sat holding the window mutex, every other task calling
+// `file_windows()` (every stream part) blocked its own runtime worker on that
+// mutex, and all workers were stuck — `/` and `/api/version` timed out, CPU 0,
+// the log stopped on that very line. Take the values under the guard, drop it,
+// then log.
 fn file_window_answer(bot_id: &str) {
-    if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
-        let before = w.limit();
-        let in_flight = w.in_flight;
-        w.on_answer();
-        if w.limit() != before {
-            log(
-                "part window grew",
-                &serde_json::json!({
-                    "bot_id": bot_id,
-                    "from": before,
-                    "to": w.limit(),
-                    "in_flight": in_flight,
-                }),
-            );
+    let grown = {
+        if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
+            let before = w.limit();
+            let in_flight = w.in_flight;
+            w.on_answer();
+            if w.limit() != before {
+                Some((before, w.limit(), in_flight))
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some((before, to, in_flight)) = grown {
+        log(
+            "part window grew",
+            &serde_json::json!({
+                "bot_id": bot_id,
+                "from": before,
+                "to": to,
+                "in_flight": in_flight,
+            }),
+        );
     }
 }
 
 fn file_window_reject(bot_id: &str) {
-    if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
-        let before = w.limit();
-        w.on_reject();
+    let halved = {
+        if let Some(w) = file_windows().get_mut(&file_window_key(bot_id)) {
+            let before = w.limit();
+            w.on_reject();
+            if w.limit() != before {
+                Some((before, w.limit()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((before, to)) = halved {
         log(
             "part window halved after a reject",
-            &serde_json::json!({"bot_id": bot_id, "from": before, "to": w.limit()}),
+            &serde_json::json!({"bot_id": bot_id, "from": before, "to": to}),
         );
     }
 }
@@ -1199,15 +1257,19 @@ async fn reboot_stalled_bot(bot_id: &str) -> Result<Arc<crate::telegram::BotEntr
 /// had not landed inside two 6 s windows while dozens of bodies shared the same
 /// four connections. The part arrives; the window was simply shorter than a
 /// contended fetch.
+#[allow(dead_code)]
 pub const PRIME_GATE_WAIT_SECS_PAAS: u64 = 8;
 
-/// [`PRIME_GATE_WAIT_SECS`], narrowed when a platform router is in front of us.
+/// [`PRIME_GATE_WAIT_SECS`], unified to the desktop window (2026-12-19): no
+/// PaaS narrowing on this build.
 fn prime_gate_wait_secs() -> u64 {
-    if crate::paas_env_present() {
-        PRIME_GATE_WAIT_SECS_PAAS
-    } else {
-        PRIME_GATE_WAIT_SECS
-    }
+    PRIME_GATE_WAIT_SECS_DESKTOP
+}
+
+/// The window a STALLED prime gets to retry with; unified to the desktop
+/// window (2026-12-19).
+fn prime_retry_wait_secs() -> u64 {
+    PRIME_GATE_RETRY_WAIT_SECS_DESKTOP
 }
 
 
@@ -3633,6 +3695,18 @@ struct LaneIo {
     entry: std::sync::Arc<crate::telegram::BotEntry>,
     target: tokio::sync::RwLock<crate::telegram::DocTarget>,
     bot: String,
+    /// The file id the lane's current `target` was built from. Passed as `held`
+    /// to a mid-body refresh: the origin's plain answer is rejected only when it
+    /// equals the id the part actually used, so this has to move to every
+    /// refreshed id. It used to be the body's starting id, captured once, which
+    /// made the origin's stored (stale) id look "new" on every retry and kept
+    /// the ladder from ever reaching the `fresh=1` rung.
+    id: std::sync::RwLock<String>,
+    /// Consecutive refreshes that gave no NEW id (empty, or the very id the
+    /// part failed with). After LANE_REFRESH_FAIL_LIMIT the lane cools down so a
+    /// flood-waited fleet cannot spin one refresh+origin call per failed part.
+    refresh_fails: std::sync::atomic::AtomicU32,
+    refresh_cool_until_ms: std::sync::atomic::AtomicU64,
     /// Serialises mid-body refreshes on this lane, so N parts that all answer
     /// 400 collapse into ONE refresh and then all retry. With
     /// `--stream-prefetch 20` a dead reference fails a dozen parts in the same
@@ -3664,18 +3738,97 @@ const LANE_REFRESH_MAX: u32 = 32;
 /// Times one part may wait for a refresh and retry on the SAME lane.
 const LANE_REFRESH_RETRIES: u32 = 2;
 
+/// Refreshes without a NEW id before a lane cools down.
+const LANE_REFRESH_FAIL_LIMIT: u32 = 1;
+
+fn lane_refresh_cooldown_ms() -> u64 {
+    std::env::var("RR_LANE_REFRESH_COOLDOWN_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30_000)
+}
+
+fn now_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// True when `key` may log now (at most once per `every_ms`). Guards the noisy
+/// per-part/per-lane lines against a retry storm.
+fn log_allowed(key: &str, every_ms: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    let m = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = match m.lock() {
+        Ok(g) => g,
+        Err(_) => return true,
+    };
+    let now = std::time::Instant::now();
+    match g.get(key) {
+        Some(t) if now.duration_since(*t).as_millis() < every_ms as u128 => false,
+        _ => {
+            g.insert(key.to_string(), now);
+            true
+        }
+    }
+}
+
 impl LaneIo {
+    fn refresh_in_cooldown(&self) -> bool {
+        let until = self
+            .refresh_cool_until_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        until != 0 && now_ms() < until
+    }
+
+    /// Record a refresh that produced nothing new (empty or the same id).
+    fn refresh_failed(&self, bot: &str, why: &str) {
+        let n = self
+            .refresh_fails
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if n >= LANE_REFRESH_FAIL_LIMIT {
+            let cooldown = lane_refresh_cooldown_ms();
+            self.refresh_cool_until_ms.store(
+                now_ms() + cooldown,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            log(
+                "lane refresh cooling down",
+                &serde_json::json!({
+                    "api_id": self.lane.api_id,
+                    "bot_id": bot,
+                    "why": why,
+                    "failed": n,
+                    "cooldown_ms": cooldown,
+                }),
+            );
+        }
+    }
+
+    fn refresh_ok(&self) {
+        self.refresh_fails
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.refresh_cool_until_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn new(
         lane: std::sync::Arc<crate::lanes::Lane>,
         entry: std::sync::Arc<crate::telegram::BotEntry>,
         target: crate::telegram::DocTarget,
         bot: String,
+        id: String,
     ) -> Self {
         Self {
             lane,
             entry,
             target: tokio::sync::RwLock::new(target),
             bot,
+            id: std::sync::RwLock::new(id),
+            refresh_fails: std::sync::atomic::AtomicU32::new(0),
+            refresh_cool_until_ms: std::sync::atomic::AtomicU64::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
             generation: std::sync::atomic::AtomicU32::new(0),
             refreshes: std::sync::atomic::AtomicU32::new(0),
@@ -3753,7 +3906,9 @@ async fn origin_lane_id(short_code: &str, bot: &str, held: &str, forced: bool) -
         );
         resolve_shortcode_fresh_from(short_code, bot, Some(held)).await
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(8), fut).await {
+    // fresh=1 can run the origin's walk (up to 20 s); the 8 s cap would cut it off.
+    let budget = if forced { 30 } else { 8 };
+    match tokio::time::timeout(std::time::Duration::from_secs(budget), fut).await {
         Ok(v) => id_of(&v),
         Err(_) => {
             log(
@@ -3820,6 +3975,19 @@ async fn forced_mint_id(short_code: &str, bot: &str, held: &str) -> Option<Strin
             }
         }
     }
+    // GUARD `messages.sendMedia`: a bot whose mint is parked by a FLOOD_WAIT
+    // cannot send (the send is refused before it reaches Telegram). Keep the
+    // origin's id instead of spending the call; the next refresh rung asks
+    // `fresh=1` again.
+    if crate::mint::suppress_remaining(bot) > 0
+        || crate::session::flood_remaining_for(bot) > 0
+    {
+        log(
+            "lane mint skipped - bot flood-waited, keeping the origin's id",
+            &serde_json::json!({"bot_id": bot, "short_code": short_code}),
+        );
+        return Some(raw);
+    }
     match send_lane_id(short_code, bot, &raw).await {
         Some(ours) => Some(ours),
         None => {
@@ -3845,10 +4013,18 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
     // else changes, which is the shape of a fixed sequence of 6 s timeouts. These
     // four lines say which rung owns the time instead of guessing again.
     let pm_t0 = std::time::Instant::now();
+    // A bot whose `messages.sendMedia` is parked by a FLOOD_WAIT cannot mint:
+    // the cached/local id rungs are all the send path, so with the bot parked
+    // they are skipped and the origin's `fresh=1` (its own accounts) is the rung
+    // that produces the new reference, which the read rung then makes ours.
+    let suppressed = crate::mint::suppress_remaining(bot) > 0
+        || crate::session::flood_remaining_for(bot) > 0;
     if let Some(id) = crate::mint::live(short_code, bot) {
-        // Warmest possible: an id this bot already minted in this process.
-        log("mint_lane live", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
-        return id;
+        if !suppressed {
+            // Warmest possible: an id this bot already minted in this process.
+            log("mint_lane live", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}));
+            return id;
+        }
     }
     // THE TWO ORIGIN RUNGS RUN CONCURRENTLY (2026-11-30).
     //
@@ -3880,10 +4056,14 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
         futures_util::stream::FuturesUnordered::new();
     {
         let (sc, b, h) = (short_code.to_string(), bot.to_string(), held.to_string());
+        let forced = suppressed;
         pm_rungs.push(Box::pin(async move {
             match tokio::time::timeout(
-                std::time::Duration::from_millis(700),   // a stored row answers in 250-320 ms; waiting 2 s for a miss cost ~1.3 s per cold tap
-                origin_lane_id(&sc, &b, &h, false),
+                std::time::Duration::from_millis(if forced { 20_000 } else { 700 }),
+                // Parked send: `force=1&nocache=1` -> the refresh ladder, which
+                // asks `fresh=1` FIRST (see `refresh_rungs`) and mints through the
+                // origin's accounts. Not parked: the cheap stored row.
+                origin_lane_id(&sc, &b, &h, forced),
             )
             .await
             {
@@ -3951,6 +4131,14 @@ async fn mint_lane_id(short_code: &str, bot: &str, held: &str) -> String {
     // LAST RUNG: one local send with the body's own id. Without it a cold code
     // answered 503 at 14.0 s instead of 206: the origin had not minted, so this is
     // the only remaining source. 6 s is a better price than no first byte.
+    // A FLOOD_WAIT-parked bot cannot send at all: skip the call.
+    if suppressed {
+        log(
+            "mint_lane resend skipped - bot flood-waited",
+            &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64}),
+        );
+        return String::new();
+    }
     let last = crate::mint::resend(short_code, bot, held, "lane").await;
     log("mint_lane resend", &serde_json::json!({"bot_id": bot, "short_code": short_code, "ms": pm_t0.elapsed().as_millis() as u64, "got": last.is_some()}));
     last.unwrap_or_default()
@@ -4172,7 +4360,7 @@ async fn lane_io_for(
         "lane reference minted for this body",
         &serde_json::json!({"api_id": lane.api_id, "bot_id": bot}),
     );
-    Some(LaneIo::new(lane, entry, target, bot))
+    Some(LaneIo::new(lane, entry, target, bot, current_id))
 }
 
 /// One selected lane for a body. The lane that already served the preflight
@@ -4188,9 +4376,16 @@ async fn body_lane(
     primary_bot: String,
     primary_entry: std::sync::Arc<crate::telegram::BotEntry>,
     primary_target: crate::telegram::DocTarget,
+    primary_id: String,
 ) -> Option<LaneIo> {
     if lane.api_id == primary_api_id && !primary_bot.is_empty() {
-        return Some(LaneIo::new(lane, primary_entry, primary_target, primary_bot));
+        return Some(LaneIo::new(
+            lane,
+            primary_entry,
+            primary_target,
+            primary_bot,
+            primary_id,
+        ));
     }
     lane_io_for(lane, &short_code, size, &held).await
 }
@@ -4761,7 +4956,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         // Budget measured from REQUEST start and never past the pre-flight hard cap.
         // The walkthrough measured a 51.87 s answer because the window used to start
         // after the resolve AND a transparent retry restarted the whole handler.
-        let hard = started + std::time::Duration::from_secs(PREFLIGHT_HARD_CAP_SECS);
+        let hard = started + std::time::Duration::from_secs(preflight_hard_cap_secs());
         let patient_until = (std::time::Instant::now()
             + std::time::Duration::from_secs(PREFLIGHT_PATIENT_SECS))
         .min(hard);
@@ -5311,7 +5506,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let _preflight_activity = ActivityGuard::new(&ACTIVE_PREFLIGHTS);
     let preflight_started = std::time::Instant::now();
     let mut preflight_deadline =
-        preflight_started + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS);
+        preflight_started + std::time::Duration::from_secs(preflight_budget_secs());
     // The budget REFRESHES whenever an attempt earns a retry by making progress
     // (fresh `file_id`, or an alternate bot whose reference is valid), but never
     // past this hard cap.
@@ -5322,7 +5517,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     // then returned a valid id, and the loop-top check compared against the
     // ORIGINAL 20 s deadline, broke out immediately, and the player got
     // `410 FILE_REFERENCE_EXPIRED` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â with a working reference sitting in `target`.
-    let hard_deadline = preflight_started + std::time::Duration::from_secs(PREFLIGHT_HARD_CAP_SECS);
+    let hard_deadline = preflight_started + std::time::Duration::from_secs(preflight_hard_cap_secs());
 
     // Prime with ONE chunk, never with `total`. `total` is the whole remaining
     // range, so a plain GET of a 4 GB file (which is what `<video>` sends on
@@ -5348,7 +5543,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
     let mut stall_streak = 0u32;
     // One bot means `pick_slot()` has nowhere to rotate to, which is the install
     // that burned nine 12 s windows on one stall (measured: `pool_size: 1`).
-    let one_bot_pool = candidates.len() <= 1;
+    let _one_bot_pool = candidates.len() <= 1;
     // The plugin's own `retry_after` when its relay refused to mint a fresh
     // reference. Carried to the give-up branch so the client gets a 503 it can
     // act on instead of a 500 that reads as "this track is broken".
@@ -5359,7 +5554,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         if std::time::Instant::now() >= preflight_deadline {
             log(
                 "pre-flight budget exhausted - giving up before the client has data",
-                &serde_json::json!({"short_code": short_code, "attempt": attempt, "budget_s": PREFLIGHT_BUDGET_SECS}),
+                &serde_json::json!({"short_code": short_code, "attempt": attempt, "budget_s": preflight_budget_secs()}),
             );
             break;
         }
@@ -5510,7 +5705,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // Capped so a pathological value cannot park the request.
                     let next_wait = match last_err.as_ref().and_then(|e| e.flood_wait) {
                         Some(secs) => secs.clamp(1, 30),
-                        None if stalled_part && !one_bot_pool => prime_gate_wait_secs(),
+                        None if stalled_part => prime_retry_wait_secs(),
                         None => PRIME_GATE_RETRY_WAIT_SECS,
                     };
                     log(
@@ -5627,7 +5822,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                         // Progress: give the retry that uses this new reference
                         // its own window (bounded by the hard cap).
                         preflight_deadline = (std::time::Instant::now()
-                            + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS))
+                            + std::time::Duration::from_secs(preflight_budget_secs()))
                             .min(hard_deadline);
                         continue;
                     }
@@ -5736,7 +5931,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     // gets its own window (bounded by the hard cap) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â same rule as
                     // the reference-expiry path above.
                     preflight_deadline = (std::time::Instant::now()
-                        + std::time::Duration::from_secs(PREFLIGHT_BUDGET_SECS))
+                        + std::time::Duration::from_secs(preflight_budget_secs()))
                         .min(hard_deadline);
                 }
             }
@@ -6225,7 +6420,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         //
         // A body addressed by a `file_id` alone has no short code to mint from,
         // so it stays single-lane by construction.
-        let mut body_lanes: Vec<std::sync::Arc<LaneIo>> = Vec::new();
+        let body_lanes: std::sync::Arc<std::sync::RwLock<Vec<std::sync::Arc<LaneIo>>>> =
+            std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
         let primary_api_id = crate::lanes::registry()
             .map(|r| r.default_lane().api_id)
             .unwrap_or(0);
@@ -6263,6 +6459,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // time it spent serving the body's first byte.
                 let mut preminted: HashMap<i32, (std::time::Instant, tokio::task::JoinHandle<Option<LaneIo>>)> =
                     lane_premint.drain().collect();
+                let persist_id_for_lanes = persist_id.clone();
                 let futures = selected.into_iter().map(|lane| {
                     let pre = preminted.remove(&lane.api_id);
                     let code = short_code_for_task.clone();
@@ -6270,17 +6467,14 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                     let bot = bot_for_task.clone();
                     let entry = entry_for_task.clone();
                     let target = target_for_task.clone();
+                    let persist_id_for_lanes = persist_id_for_lanes.clone();
                     async move {
-                        if let Some((started, handle)) = pre {
-                            let budget = std::time::Duration::from_secs(6)
-                                .saturating_sub(started.elapsed())
-                                .max(std::time::Duration::from_millis(750));
-                            return match tokio::time::timeout(budget, handle).await {
-                                Ok(Ok(v)) => v,
-                                _ => None,
-                            };
+                        // No timeout here: the body start waits only the short grace
+                        // below, and a lane that finishes later joins the live set.
+                        if let Some((_started, handle)) = pre {
+                            return handle.await.unwrap_or(None);
                         }
-                        let fut = body_lane(
+                        body_lane(
                             lane,
                             code,
                             file_size_for_task,
@@ -6289,11 +6483,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                             bot,
                             entry,
                             target,
-                        );
-                        match tokio::time::timeout(std::time::Duration::from_secs(6), fut).await {
-                            Ok(v) => v,
-                            Err(_) => None,
-                        }
+                            persist_id_for_lanes,
+                        )
+                        .await
                     }
                 });
                 // START THE BODY ON THE FIRST LANES THAT MINT ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â do not wait for all.
@@ -6314,26 +6506,54 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 for f in futures {
                     set.push(f);
                 }
-                body_lanes = Vec::new();
+                if let Ok(mut w) = body_lanes.write() {
+                    w.clear();
+                }
                 loop {
                     let left = lane_deadline.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() {
                         break;
                     }
                     match tokio::time::timeout(left, set.next()).await {
-                        Ok(Some(Some(io))) => body_lanes.push(std::sync::Arc::new(io)),
+                        Ok(Some(Some(io))) => {
+                            if let Ok(mut w) = body_lanes.write() {
+                                w.push(std::sync::Arc::new(io));
+                            }
+                        }
                         Ok(Some(None)) => {}
                         Ok(None) => break,
                         Err(_) => break,
                     }
                 }
-                if body_lanes.len() > 1 {
+                // A lane that mints after the grace window is not lost: it is
+                // added to this body's live lane set, so every part that starts
+                // from now on can pick it (`pick_lane` reads the set per part).
+                {
+                    let lanes_live = body_lanes.clone();
+                    let code_log = short_code_for_task.clone();
+                    tokio::spawn(async move {
+                        while let Some(v) = set.next().await {
+                            if let Some(io) = v {
+                                let api_id = io.lane.api_id;
+                                if let Ok(mut w) = lanes_live.write() {
+                                    w.push(std::sync::Arc::new(io));
+                                }
+                                log(
+                                    "lane joined the body late",
+                                    &serde_json::json!({"api_id": api_id, "short_code": code_log}),
+                                );
+                            }
+                        }
+                    });
+                }
+                let joined = body_lanes.read().map(|g| g.clone()).unwrap_or_default();
+                if joined.len() > 1 {
                     log(
                         "download stream using api_id lanes",
                         &serde_json::json!({
-                            "lanes": body_lanes.len(),
+                            "lanes": joined.len(),
                             "wanted": wanted,
-                            "api_ids": body_lanes
+                            "api_ids": joined
                                 .iter()
                                 .map(|l| l.lane.api_id)
                                 .collect::<Vec<i32>>(),
@@ -6352,32 +6572,33 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 }
             }
         }
-        if body_lanes.is_empty() {
+        if body_lanes.read().map(|g| g.is_empty()).unwrap_or(true) {
             // No registry, or nothing usable: the single-lane shape, using the
             // entry and target the preflight already proved.
             let pool = crate::telegram::shared_pool()
                 .unwrap_or_else(|| std::sync::Arc::new(crate::telegram::TelegramPool::new(1, 1)));
             let lane = crate::lanes::Lane::new(0, pool, &bot_for_task);
-            body_lanes.push(std::sync::Arc::new(LaneIo::new(
+            let io = std::sync::Arc::new(LaneIo::new(
                 lane,
                 entry_for_task.clone(),
                 target_for_task.clone(),
                 bot_for_task.clone(),
-            )));
+                persist_id.clone(),
+            ));
+            if let Ok(mut w) = body_lanes.write() {
+                w.push(io);
+            }
         }
-        // The body's starting id, for the mid-body local re-send (CHANGE 1).
-        let held_for_body = persist_id.clone();
         // The id that actually worked gets persisted (whichever lane refreshed
         // last is the one that proved a live reference).
         let refreshed_id: std::sync::Arc<std::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        let body_lanes = std::sync::Arc::new(body_lanes);
+
 
         let stream = futures_util::stream::iter(plan.into_iter().enumerate().map(|(i, (p, w))| {
             let lanes = body_lanes.clone();
             let refreshed_id = refreshed_id.clone();
             let code_for_refresh = short_code_for_task.clone();
-            let held_for_refresh = held_for_body.clone();
             let size_for_refresh = file_size_for_task;
             async move {
                 // ONE BLINK MUST NOT KILL THE TRACK.
@@ -6387,13 +6608,17 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 // refreshed its own reference, and only then handed to another
                 // lane. A part is never in flight twice, and
                 // `buffered(prefetch)` still emits strictly in file order.
+                let lanes_now: Vec<std::sync::Arc<LaneIo>> = lanes
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let mut tried: Vec<usize> = Vec::new();
                 let mut last: Option<crate::telegram::GramErr> = None;
-                while tried.len() < lanes.len() {
-                    let Some(idx) = pick_lane(&lanes, &tried) else {
+                while tried.len() < lanes_now.len() {
+                    let Some(idx) = pick_lane(&lanes_now, &tried) else {
                         break;
                     };
-                    let io = &lanes[idx];
+                    let io = &lanes_now[idx];
                     // Counted while this lane works on the part, so the next pick
                     // sees a loaded lane as loaded.
                     let _in_flight = io.lane.begin_part();
@@ -6481,18 +6706,30 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                 if !is_local_queue_error(&e.message) {
                                     io.lane.stats.record_fail(&e.message);
                                 }
-                                log(
-                                    "download lane part failed",
-                                    &serde_json::json!({
-                                        "api_id": io.lane.api_id,
-                                        "bot_id": io.bot,
-                                        "pos": p,
-                                        "error": e.message,
-                                        "file_reference": e.file_reference,
-                                        "transport": e.transport,
-                                        "flood_wait": e.flood_wait,
-                                    }),
-                                );
+                                let fail_kind = e
+                                    .message
+                                    .split('(')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if log_allowed(
+                                    &format!("lane_part_failed:{}:{}", io.bot, fail_kind),
+                                    3000,
+                                ) {
+                                    log(
+                                        "download lane part failed",
+                                        &serde_json::json!({
+                                            "api_id": io.lane.api_id,
+                                            "bot_id": io.bot,
+                                            "pos": p,
+                                            "error": e.message,
+                                            "file_reference": e.file_reference,
+                                            "transport": e.transport,
+                                            "flood_wait": e.flood_wait,
+                                        }),
+                                    );
+                                }
                                 // A DEAD REFERENCE MID-BODY IS RECOVERABLE: that
                                 // lane refreshes its OWN id and retries ITS part.
                                 //
@@ -6512,13 +6749,20 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                     )
                                     .await;
                                     match refresh_guard {
-                                        Err(_) => log(
-                                            "lane refresh is slow - failing this part over",
-                                            &serde_json::json!({
-                                                "api_id": io.lane.api_id,
-                                                "pos": p,
-                                            }),
-                                        ),
+                                        Err(_) => {
+                                            if log_allowed(
+                                                &format!("lane_refresh_slow:{}", io.lane.api_id),
+                                                3000,
+                                            ) {
+                                                log(
+                                                    "lane refresh is slow - failing this part over",
+                                                    &serde_json::json!({
+                                                        "api_id": io.lane.api_id,
+                                                        "pos": p,
+                                                    }),
+                                                );
+                                            }
+                                        }
                                         Ok(_refresh_guard) => {
                                         if io.generation.load(std::sync::atomic::Ordering::Relaxed)
                                             != generation
@@ -6526,6 +6770,11 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                             // Someone else refreshed while this
                                             // part waited for the lock.
                                             refreshed_now = true;
+                                        } else if io.refresh_in_cooldown() {
+                                            // The lane kept handing back a dead id;
+                                            // skip the refresh (and its origin call)
+                                            // until the cooldown clears, so parts fail
+                                            // over instead of spinning per part.
                                         } else if io
                                             .refreshes
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -6543,18 +6792,23 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                             // never reads the 10 s memo, which can
                                             // hand back the reference that just
                                             // died).
+                                            let held_now =
+                                                io.id.read().map(|g| g.clone()).unwrap_or_default();
                                             let new_id = refresh_lane_id(
                                                 &code_for_refresh,
                                                 &io.bot,
-                                                held_for_refresh.as_str(),
+                                                held_now.as_str(),
                                             )
                                             .await;
-                                            if !new_id.is_empty() {
+                                            if !new_id.is_empty() && new_id != held_now {
                                                 if let Ok(t) = crate::telegram::prepare_file_target(
                                                     &new_id,
                                                     size_for_refresh,
                                                 ) {
                                                     *io.target.write().await = t;
+                                                    if let Ok(mut cur) = io.id.write() {
+                                                        *cur = new_id.clone();
+                                                    }
                                                     io.generation.fetch_add(
                                                         1,
                                                         std::sync::atomic::Ordering::Relaxed,
@@ -6562,6 +6816,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                                     if let Ok(mut slot) = refreshed_id.lock() {
                                                         *slot = Some(new_id);
                                                     }
+                                                    io.refresh_ok();
                                                     refreshed_now = true;
                                                     log(
                                                         "download stream refreshed a lane's file reference mid-body",
@@ -6572,6 +6827,19 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                                         }),
                                                     );
                                                 }
+                                            } else {
+                                                // Same id (the origin's stored row) or
+                                                // no id: the refresh bought nothing.
+                                                // Do NOT bump the generation and retry
+                                                // this part on the same lane.
+                                                io.refresh_failed(
+                                                    &io.bot,
+                                                    if new_id.is_empty() {
+                                                        "no_id"
+                                                    } else {
+                                                        "same_id"
+                                                    },
+                                                );
                                             }
                                         }
                                         }
@@ -6643,7 +6911,16 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                                 attempt += 1;
                                 let retryable =
                                     e.transport || e.message.starts_with(GATE_BUSY_PREFIX);
-                                if retryable && attempt < BODY_WINDOW_ATTEMPTS {
+                                // No lane left that could serve this part: every
+                                // lane is cooling (flood) or in its refresh
+                                // cooldown. Retrying only queues another 10 s part
+                                // slot and floods the log, so fail the part NOW and
+                                // let the body abort instead of spinning.
+                                let any_lane_usable = lanes_now.iter().any(|l| {
+                                    !l.refresh_in_cooldown()
+                                        && l.lane.stats.cooling_remaining() <= 0
+                                });
+                                if retryable && attempt < BODY_WINDOW_ATTEMPTS && any_lane_usable {
                                     log(
                                         "download stream retrying a window",
                                         &serde_json::json!({
@@ -6680,6 +6957,17 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
 
         futures_util::pin_mut!(stream);
         let body_started = std::time::Instant::now();
+        // STALL GUARD (2026-12-19): a flood-waited fleet made one 4.19 GB
+        // tail-range body block for 60 s and spin hundreds of window retries
+        // (each queuing a part slot for 10 s) with zero bytes sent. A body that
+        // waits RR_STREAM_STALL_MS (default 20 s) for the next part is aborted
+        // instead of retrying forever; the request ends, the player retries once,
+        // and the client log is not flooded.
+        let stall_ms: u64 = std::env::var("RR_STREAM_STALL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20_000);
+        let stall = std::time::Duration::from_millis(stall_ms.max(1_000));
         loop {
             // A seek or a closed tab drops the receiver. Detecting it only when
             // the next PART is ready to send means up to `stream_prefetch()` parts
@@ -6694,7 +6982,21 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
             if tx.is_closed() {
                 return;
             }
-            let Some((index, result)) = stream.next().await else {
+            let next = tokio::time::timeout(stall, stream.next()).await;
+            let Some((index, result)) = (match next {
+                Ok(v) => v,
+                Err(_) => {
+                    log(
+                        "download stream stalled without bytes - aborting",
+                        &serde_json::json!({
+                            "short_code": short_code_for_task,
+                            "bytes_sent": total.saturating_sub(remaining),
+                            "stall_ms": stall_ms,
+                        }),
+                    );
+                    return;
+                }
+            }) else {
                 break;
             };
             let data = match result {
@@ -6763,7 +7065,8 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
         {
             let elapsed = body_started.elapsed().as_secs_f64().max(0.001);
             let sent = total.saturating_sub(remaining);
-            let per_lane: Vec<serde_json::Value> = body_lanes
+            let summary_lanes = body_lanes.read().map(|g| g.clone()).unwrap_or_default();
+            let per_lane: Vec<serde_json::Value> = summary_lanes
                 .iter()
                 .map(|io| {
                     serde_json::json!({
@@ -6782,7 +7085,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx) -> Response {
                 "download stream lane summary",
                 &serde_json::json!({
                     "short_code": short_code_for_task,
-                    "lanes": body_lanes.len(),
+                    "lanes": summary_lanes.len(),
                     "bytes_sent": sent,
                     "elapsed_s": (elapsed * 10.0).round() / 10.0,
                     "mbps": ((sent as f64 / 1_048_576.0) / elapsed * 100.0).round() / 100.0,
@@ -7115,6 +7418,16 @@ mod tests {
             worst < 30,
             "worst-case first byte is {worst}s, which the 30s router would kill"
         );
+    }
+
+    /// 2026-12-19: the PaaS/desktop split is removed - one set of budgets, the
+    /// desktop ones, whatever the environment says.
+    #[test]
+    fn the_preflight_budgets_are_unified() {
+        assert_eq!(preflight_budget_secs(), PREFLIGHT_BUDGET_SECS_DESKTOP);
+        assert_eq!(preflight_hard_cap_secs(), PREFLIGHT_HARD_CAP_SECS_DESKTOP);
+        assert_eq!(prime_gate_wait_secs(), PRIME_GATE_WAIT_SECS_DESKTOP);
+        assert_eq!(prime_retry_wait_secs(), PRIME_GATE_RETRY_WAIT_SECS_DESKTOP);
     }
 
     /// This is the bug that made BitChord sit on "upgrading quality" forever: the

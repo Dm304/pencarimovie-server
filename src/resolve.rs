@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
 use crate::cache;
 use crate::config::wp_api_base;
@@ -134,6 +135,32 @@ fn has_id(v: &Value) -> bool {
     !a.is_empty() || !b.is_empty()
 }
 
+/// The file id a resolve answer names, or empty.
+fn answer_id(v: &Value) -> String {
+    ["file_id_mt", "file_id_tmp", "file_id"]
+        .iter()
+        .map(|k| jstr(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+/// True when the answer names an id DIFFERENT from the one the caller already
+/// holds. A refresh that answers the same id is not a refresh: Telegram just
+/// refused that reference, so it must neither be memoised as the 10 s
+/// "resolve_fresh" answer nor be reused from the memo when the caller holds that
+/// same id (otherwise the next attempt hits the memo, sees the same id, and the
+/// download gives up with ORIGIN_BUSY).
+fn names_new_id(v: &Value, held: Option<&str>) -> bool {
+    let id = answer_id(v);
+    if id.is_empty() {
+        return false;
+    }
+    match held.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => id != h,
+        None => true,
+    }
+}
+
 /// `fresh=1` answered with a MESSAGE to read instead of a file_id.
 ///
 /// The origin names the message `saving_do_action()` recorded for the send, so the
@@ -199,14 +226,12 @@ fn file_size_of(v: &Value) -> u64 {
 }
 
 pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
-    // NOT AN ANCHOR: a message id the ORIGIN named (2026-11-30).
-    //
-    // `src_message_id` comes from the send the ORIGIN performed, so it addresses a
-    // message in that sender's chat. Reading it back needs a peer this session does
-    // not hold, and every attempt answered `message_did_not_come_back` Ã¢â‚¬â€ measured over
-    // one suite run: 4 reads, 4 declined, ids 3980244 / 2687333 / 19345496 / 7733604.
-    // Only a message THIS bot sent is one it can read by id, so anchors are written by
-    // `mint::resend()` (its own sendMedia reply) and by `read_target()` alone.
+    // 2026-12-19: the origin's src_message_id is seeded as a read anchor at the end
+    // of this function. grammers getMessages for a private chat needs only the
+    // message id (a peer is not required), so the earlier "not an anchor" rule -
+    // written when the origin-named message declined on a peer this session did not
+    // hold - left every stale-reference refresh with no_anchor_for_this_pair.
+    // read_target()/mint::resend() still write their own (stronger) anchors.
     let _ = (short_code, bot_id, data);
     if !has_id(data) {
         return;
@@ -242,6 +267,16 @@ pub fn save_resolve_cache(short_code: &str, bot_id: &str, data: &Value) {
     // A success always clears the negative marker, so a code that resolves later is
     // immediately eligible again.
     cache::invalidate("resolve_miss", &key);
+    // Seed the read anchor from the message the ORIGIN named. Without this every
+    // stale-reference refresh logged `read-refresh declined {msg_id:0,
+    // reason:"no_anchor_for_this_pair"}` and fell through to the relay mint. The
+    // document id is checked against the held file id on the read (doc_id 0 =
+    // unknown here), so a message that names another document is still declined.
+    let src_msg = data.get("src_message_id").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    if src_msg > 0 && !short_code.trim().is_empty() && !bot_id.trim().is_empty() {
+        let src_peer = data.get("src_peer_id").and_then(|x| x.as_i64()).unwrap_or(0);
+        crate::mint::remember_anchor(bot_id, short_code, src_msg, src_peer, 0, 0);
+    }
 }
 
 pub fn invalidate_resolve_cache(short_code: &str, bot_id: &str) {
@@ -307,12 +342,20 @@ pub async fn resolve_shortcode_fresh_from(
 ) -> Value {
     let key = cache_key(short_code, bot_id);
     if let Some(v) = cache::get("resolve_fresh", &key) {
-        if has_id(&v) {
+        if has_id(&v) && names_new_id(&v, held) {
             log(
                 "fresh resolve memo hit - reusing the refresh",
                 &serde_json::json!({"short_code": short_code, "bot_id": bot_id}),
             );
             return (*v).clone();
+        }
+        if has_id(&v) {
+            // The memo holds the very id the caller is trying to replace (the
+            // answer that was just refused): reuse is pointless, ask again.
+            log(
+                "fresh resolve memo holds the refused id - resolving again",
+                &serde_json::json!({"short_code": short_code, "bot_id": bot_id}),
+            );
         }
     }
     log(
@@ -325,7 +368,7 @@ pub async fn resolve_shortcode_fresh_from(
     // [`resolve_shortcode_status_inner`] runs first and only a `None` from it
     // reaches that knob.
     let res = resolve_shortcode_from(short_code, bot_id, true, held).await;
-    if has_id(&res) {
+    if has_id(&res) && names_new_id(&res, held) {
         cache::put("resolve_fresh", &key, &res, FRESH_MEMO_TTL, 0);
     }
     res
@@ -346,7 +389,7 @@ pub async fn resolve_shortcode_forced(short_code: &str, bot_id: &str, held: Opti
     let key = cache_key(short_code, bot_id);
     invalidate_resolve_cache(short_code, bot_id);
     let res = resolve_shortcode_from(short_code, bot_id, true, held).await;
-    if has_id(&res) {
+    if has_id(&res) && names_new_id(&res, held) {
         cache::put("resolve_fresh", &key, &res, FRESH_MEMO_TTL, 0);
     }
     res
@@ -725,6 +768,13 @@ fn refresh_rungs(
 ) -> Vec<Refresh> {
     let minted = crate::mint::live(short_code, bot_id);
     let held = held.map(str::trim).filter(|s| !s.is_empty());
+    // A `FLOOD_WAIT` on THIS bot's account parks its `messages.sendMedia` for
+    // hours. The local rungs are exactly that send, so they are skipped: only
+    // the read and the origin's `fresh=1` can still produce a live reference
+    // (the origin mints through its OWN accounts and answers a message the read
+    // rung rebuilds without any send).
+    let suppressed = crate::mint::suppress_remaining(bot_id) > 0
+        || crate::session::flood_remaining_for(bot_id) > 0;
     let mut out: Vec<Refresh> = Vec::with_capacity(4);
     // READ FIRST (2026-11-30). The refused reference is usually on a file this client
     // sent itself, and that message is still in the bot's own history: reading it back
@@ -736,18 +786,29 @@ fn refresh_rungs(
         out.push(Refresh::Read(id.to_string()));
     }
     if let Some(id) = &minted {
-        out.push(Refresh::Local(id.clone(), "minted_id"));
+        if !suppressed {
+            out.push(Refresh::Local(id.clone(), "minted_id"));
+        }
     }
     if origin_up {
         // ONE plain rung, then the regenerate rung. The plain call is the cheap half
         // for a WARM code (~50 ms) and also the cold half (it mints inline), so it no
         // longer needs a `cache_only` twin in front of it; only a code whose stored
         // row is the reference Telegram just refused needs `fresh=1` to be re-minted.
-        out.push(Refresh::OriginPlain);
-        out.push(Refresh::OriginFresh);
+        //
+        // With this bot's send parked, `fresh=1` goes FIRST: the plain answer is the
+        // stored row (the reference just refused), and `fresh=1` is the only origin
+        // rung that mints a NEW id/message through the origin's own accounts.
+        if suppressed {
+            out.push(Refresh::OriginFresh);
+            out.push(Refresh::OriginPlain);
+        } else {
+            out.push(Refresh::OriginPlain);
+            out.push(Refresh::OriginFresh);
+        }
     }
     if let Some(id) = held {
-        if minted.as_deref() != Some(id) {
+        if !suppressed && minted.as_deref() != Some(id) {
             out.push(Refresh::Local(id.to_string(), "caller_id"));
         }
     }
@@ -1083,8 +1144,15 @@ async fn refresh_before_origin(
                         .map(|k| jstr(&body, k))
                         .find(|s| !s.is_empty())
                         .unwrap_or_default();
-                    if let Some(new_id) = one_local(short_code, bot, &id, "fresh_id").await {
-                        return Some(id_body(short_code, bot, &new_id));
+                    // A suppressed bot cannot send: the response already carries the
+                    // reference rebuilt by `renew_from_message` when the origin named
+                    // a readable message, so spend no `messages.sendMedia` here.
+                    let suppressed = crate::mint::suppress_remaining(bot) > 0
+                        || crate::session::flood_remaining_for(bot) > 0;
+                    if !suppressed {
+                        if let Some(new_id) = one_local(short_code, bot, &id, "fresh_id").await {
+                            return Some(id_body(short_code, bot, &new_id));
+                        }
                     }
                     // The send was refused: the origin's id is still worth more
                     // than nothing, and the caller's own refresh can retry it.
@@ -1429,6 +1497,14 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
             bots.push(id.to_string());
         }
     }
+    // The api_id lanes serve the body; their bots are candidates too (2026-12-18).
+    // The local pool is often empty on a desktop install, so without this the
+    // "concurrent" race ran one bot while 19 lanes minted for the same code.
+    for id in lane_warm_targets("") {
+        if !crate::session::is_bot_dead(&id) && !bots.iter().any(|b| b == &id) {
+            bots.push(id);
+        }
+    }
 
     let mut last = Value::Object(serde_json::Map::new());
     // A bot the origin quoted a wait for goes to the BACK of the order, not out of
@@ -1448,10 +1524,26 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
             }),
         );
     }
-    for bot in ready.into_iter().chain(parked) {
-        // Boxed: `resolve_shortcode_concurrent` is reachable from
-        // `resolve_shortcode`, so the future would otherwise be infinitely sized.
-        let res = Box::pin(resolve_shortcode(short_code, &bot, false)).await;
+    // EVERY CANDIDATE BOT IS ASKED AT ONCE, FIRST USABLE ANSWER WINS (2026-12-18).
+    //
+    // Sequential probing made the whole pool wait behind the first bot's cold
+    // mint (~10 s) while another bot answered in ~1 s; the download pre-flight
+    // then hit its 15 s budget and answered 503 ORIGIN_BUSY while the winning
+    // id was already sitting in a lane's mint cache. Dropping `racing` cancels
+    // the losers, so no request outlives the race.
+    let mut racing: FuturesUnordered<_> = ready
+        .into_iter()
+        .chain(parked)
+        .map(|bot| {
+            let sc = short_code.to_string();
+            async move {
+                let res = resolve_shortcode(&sc, &bot, false).await;
+                (bot, res)
+            }
+        })
+        .collect();
+
+    while let Some((bot, res)) = racing.next().await {
         if has_id(&res) {
             return res;
         }
@@ -1464,18 +1556,10 @@ async fn resolve_shortcode_concurrent_inner(short_code: &str, candidates: &[Stri
         }
         // A BUSY ORIGIN IS A GLOBAL VERDICT, not a per-bot miss.
         //
-        // `resolve_shortcode` already waited out the advertised `retry_after` once
-        // per call (5 s), so walking the rest of the pool pays that wait again for
-        // every bot AND fires two requests per bot at the endpoint that is
-        // rate-limiting us. Neither can succeed: the answer is not about the bot.
-        //
-        // MEASURED 2026-11-22 against an always-busy origin (tools/stub_origin.mjs,
-        // FD_WP_API_BASE): ONE /api/download produced 7 `/resolve-file` calls across
-        // four bots and took **20.0 s** to answer 503 Ã¢â‚¬â€ and the walk had not
-        // finished the pool. Breaking here leaves the caller's existing
-        // `503 ORIGIN_BUSY + Retry-After` answer, ~5 s sooner, with 2 calls.
+        // Once one bot quotes a wait no other bot can succeed either, so stop
+        // the race instead of letting the rest of the pool hammer the endpoint.
         if busy {
-            break;
+            return last;
         }
     }
     last
@@ -1928,8 +2012,9 @@ pub fn lane_warm_targets(primary: &str) -> Vec<String> {
 /// Give every LANE bot its own row for the codes of a list, in parallel (four lanes
 /// in flight at once).
 ///
-/// Returns `(lanes_warmed, codes_resolved)`. Skips the primary (the caller already
-/// warmed it) and any code this process already holds a full resolve for.
+/// Returns `(lanes_warmed, codes_resolved)`. The primary is a target like any
+/// other (first in `lane_warm_targets`); there is no separate primary pass. Any
+/// code this process already holds a full resolve for is skipped per bot.
 ///
 /// ONE batch request per lane, not one `/resolve-file` relay per (code, lane).
 /// The relay form was measured at 15 s per code with a 250 ms gap between them,
@@ -1945,7 +2030,7 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
         return (0, 0);
     }
     let targets = lane_warm_targets(primary);
-    if targets.len() < 2 {
+    if targets.is_empty() {
         return (0, 0);
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -1960,11 +2045,11 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     if wanted.is_empty() {
         return (0, 0);
     }
-    // Every lane bot except the primary, minus the ones already retired. Each gets
-    // the codes it neither has cached nor was just proven to miss.
+    // Every target (the primary first, then every lane bot with a session), minus
+    // the ones already retired. Each gets the codes it neither has cached nor was
+    // just proven to miss.
     let jobs: Vec<(String, Vec<String>)> = targets
         .iter()
-        .skip(1)
         .filter(|bot| !crate::session::is_bot_dead(bot))
         .filter_map(|bot| {
             let missing: Vec<String> = wanted
@@ -1999,6 +2084,17 @@ pub async fn warm_lane_bots(codes: &[String], primary: &str) -> (usize, usize) {
     for (bot, code_count, res) in results {
         lanes += 1;
         warmed += res.resolved;
+        // ONLY a proven absence suppresses a retry (per bot). A code the origin
+        // merely QUEUED is in flight and must stay retryable.
+        for code in &res.failed_codes {
+            cache::put(
+                "resolve_miss",
+                &miss_key(code, &bot),
+                &serde_json::json!(1),
+                RESOLVE_MISS_TTL,
+                0,
+            );
+        }
         log(
             "lane warm batch",
             &serde_json::json!({
@@ -2055,27 +2151,43 @@ pub fn prewarm_streams_batch_limited(
     if effective.is_empty() {
         return 0;
     }
-    // Kept whole for the lane pass below: the loop consumes `codes`.
-    let all_codes: Vec<String> = codes.clone();
-    let mut missing: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for c in codes {
-        let c = c.trim().to_string();
-        if c.is_empty() || !seen.insert(c.clone()) {
-            continue;
-        }
-        match resolve_shortcode_cached(&c, &effective) {
-            Some(v) if has_id(&v) => {}
-            _ => {
-                // A code the origin just refused is not worth another attempt yet.
-                if cache::get("resolve_miss", &miss_key(&c, &effective)).is_some() {
-                    continue;
-                }
-                missing.push(c)
-            }
-        }
+    // The whole code set, deduped: the pass below runs over EVERY target (the
+    // primary first, then each lane bot with a session) in one fan-out.
+    let all_codes: Vec<String> = {
+        let mut seen: HashSet<String> = HashSet::new();
+        codes
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+            .collect()
+    };
+    if all_codes.is_empty() {
+        return 0;
     }
-    if missing.is_empty() {
+    // What is still cold for the PRIMARY (the list's own bot): kept for the return
+    // value and the log. Every target gets the same question asked per bot inside
+    // `warm_lane_bots`.
+    let missing: Vec<String> = all_codes
+        .iter()
+        .filter(|c| match resolve_shortcode_cached(c, &effective) {
+            Some(v) if has_id(&v) => false,
+            // A code the origin just refused is not worth another attempt yet.
+            _ => cache::get("resolve_miss", &miss_key(c, &effective)).is_none(),
+        })
+        .cloned()
+        .collect();
+    let targets = lane_warm_targets(&effective);
+    let any_missing = !missing.is_empty()
+        || targets
+            .iter()
+            .filter(|bot| !crate::session::is_bot_dead(bot))
+            .any(|bot| {
+                all_codes.iter().any(|c| {
+                    resolve_shortcode_cached(c, bot).is_none()
+                        && cache::get("resolve_miss", &miss_key(c, bot)).is_none()
+                })
+            });
+    if !any_missing {
         return 0;
     }
     // The `limit` argument no longer truncates the code set.
@@ -2122,7 +2234,8 @@ pub fn prewarm_streams_batch_limited(
     let ctx = context.to_string();
     log(
         "prewarm streams batch",
-        &serde_json::json!({"context": ctx, "missing": n, "bot_id": effective}),
+        &serde_json::json!({"context": ctx, "missing": n, "bot_id": effective,
+                            "targets": targets.len()}),
     );
     // Detached: the list goes back to the player now. `warmup_resolve_batch`
     // persists each hit, so the NEXT Play skips the resolve entirely.
@@ -2131,57 +2244,21 @@ pub fn prewarm_streams_batch_limited(
     // already parked every code it could not answer in its own paced queue, and a
     // relay here would contend with that drain for the same `tgfile_relay_lock`.
     tokio::spawn(async move {
-        let res = warmup_resolve_batch(&missing, &effective).await;
-        // ONLY a proven absence suppresses a retry. A code the origin merely
-        // QUEUED ("Deferred (warmup paced)" / "Enqueued for background warmup") is
-        // in flight and must stay retryable Ã¢â‚¬â€ suppressing it for the miss TTL is
-        // how the one row a viewer taps stayed cold.
-        for code in &res.failed_codes {
-            cache::put(
-                "resolve_miss",
-                &miss_key(code, &effective),
-                &serde_json::json!(1),
-                RESOLVE_MISS_TTL,
-                0,
-            );
-        }
-        // `suppressed_for_secs` is only meaningful when something was actually
-        // suppressed. Reporting it unconditionally made a wholly-queued pass read
-        // as "5 codes suppressed for 60 s" when in fact ZERO were Ã¢â‚¬â€ the exact
-        // misreading that hid the queued-vs-missing bug in the first place.
-        let ctx_label = ctx.clone();
-        let mut ctx = serde_json::json!({
-            "context": ctx,
-            "resolved": res.resolved,
-            "queued": res.pending,
-            "failed": res.failed,
-        });
-        if res.failed > 0 {
-            ctx["suppressed_for_secs"] = serde_json::json!(RESOLVE_MISS_TTL);
-        }
-        log("prewarm streams batch finished", &ctx);
-
-        // Then the LANE bots. The pass above warmed the bot that rendered the
-        // list; every lane bot still has no row for these codes, so its first
-        // Play mint exceeds the body's 6 s lane-setup window and the lane is
-        // dropped (`wanted: 6`, `lanes: 1`, 8.3 s TTFB Ã¢â‚¬â€ measured). This is the
-        // only place the work can happen: the origin's own warm queue is a
-        // disabled service, and its batch endpoint warms a single bot_id.
-        let targets = lane_warm_targets(&effective);
-        if targets.len() > 1 {
-            let t0 = std::time::Instant::now();
-            let (lanes, resolved) = warm_lane_bots(&all_codes, &effective).await;
-            log(
-                "prewarm spread over lane bots",
-                &serde_json::json!({
-                    "context": ctx_label,
-                    "lane_bots": targets.len() - 1,
-                    "lanes_warmed": lanes,
-                    "resolved": resolved,
-                    "ms": t0.elapsed().as_millis() as u64,
-                }),
-            );
-        }
+        // ONE fan-out over every target (primary + lanes): one `/resolve-files`
+        // batch per bot, four in flight. There is no separate primary pass; the
+        // primary is simply the first target `lane_warm_targets` returns.
+        let t0 = std::time::Instant::now();
+        let (lanes, resolved) = warm_lane_bots(&all_codes, &effective).await;
+        log(
+            "prewarm streams batch finished",
+            &serde_json::json!({
+                "context": ctx,
+                "targets": targets.len(),
+                "lanes_warmed": lanes,
+                "resolved": resolved,
+                "ms": t0.elapsed().as_millis() as u64,
+            }),
+        );
     });
     n
 }
